@@ -1,6 +1,6 @@
 import { getStore } from "@netlify/blobs";
 // The trading engine. Runs every minute on Netlify, with or without any browser open.
-export const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',only:'',minVol:10,start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false,max:10,lev:10,size:'risk',margin:5};
+export const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',only:'',minVol:0,start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false,max:10,lev:10,size:'risk',margin:5};
 const MS={'1m':6e4,'5m':3e5,'15m':9e5}, wait=ms=>new Promise(r=>setTimeout(r,ms));
 export const users=()=>[1,2,3,4].map(i=>[(process.env['USER'+i]||'').trim().toLowerCase(),process.env['PASS'+i]]).filter(([u,p])=>u&&p);
 const api=async q=>(await (await fetch('https://api.bitget.com/api/v2/mix/market/'+q,{signal:AbortSignal.timeout(6000)})).json()).data;
@@ -31,15 +31,21 @@ function signal(C,f){const i=C.length-2,c=C[i],p=C[i-1],dir=c&&Math.sign(c.c-c.o
  const imp=f.retrace&&ratio(c)>=.7&&body(c)>avg;if(names.length+(imp?1:0)<f.need)return;
  if(f.trend){const h=C.slice(Math.max(0,i-150),i+1),fast=ema(h,20),slow=ema(h,50);if((fast-slow)*dir<=0||(c.c-slow)*dir<=0)return}
  return{dir,names,candle:c}}
-export default async()=>{const began=Date.now(),T=await tickers(),cache={};
+const beat=d=>store().setJSON('_health',d);
+export default async()=>{try{await run();await beat({lastRun:new Date().toISOString(),error:null})}catch(e){await beat({lastRun:new Date().toISOString(),error:String(e.message||e)});throw e}return new Response('ok')};
+async function run(){const began=Date.now(),T=await tickers(),cache={};
  const get=(s,tf,n)=>cache[s+tf+n]||=candles(s,tf,n).catch(()=>[]);
  for(const [name] of users()){const S=await read(name);if(!S.running&&!S.ps.length)continue;const f=S.cfg;
   const mins={};for(const s of new Set([...S.ps.map(p=>p.sym),...Object.keys(S.wait)]))mins[s]=await get(s,'1m',200);
-  const found={};let scanned=0;
-  if(S.running&&!S.paused&&f.auto&&Math.floor(began/6e4)%(MS[f.tf]/6e4)===0){
+  const found={},id=Math.floor(began/MS[f.tf]);let done=S.scan?.id===id?S.scan.done:0,hits=S.scan?.id===id?S.scan.hits:0,total=0,ran=false;
+  if(S.running&&!S.paused&&f.auto){
    const only=String(f.only).toUpperCase().split(/[\s,]+/).filter(Boolean);
-   const L=Object.keys(T).filter(s=>T[s].vol>=f.minVol*1e6&&(!only.length||only.includes(s))).sort((a,b)=>T[b].vol-T[a].vol).slice(0,200);
-   for(let i=0;i<L.length&&Date.now()-began<22000;i+=12){await Promise.all(L.slice(i,i+12).map(async s=>{const g=signal(await get(s,f.tf,200),f);scanned++;if(g)found[s]=g}));await wait(700)}}
+   // every USDT futures pair, most traded first; each run continues where the last one stopped
+   const L=Object.keys(T).filter(s=>T[s].vol>=f.minVol*1e6&&(!only.length||only.includes(s))).sort((a,b)=>T[b].vol-T[a].vol);total=L.length;
+   while(done<L.length){const part=L.slice(done,done+12),fresh=part.some(s=>!cache[s+f.tf+200]);
+    if(fresh&&Date.now()-began>17000)break;
+    await Promise.all(part.map(async s=>{const g=signal(await get(s,f.tf,200),f);if(g)found[s]=g}));done+=part.length;ran=true;if(fresh)await wait(700)}
+   hits+=Object.keys(found).length}
   await update(name,S=>{
    for(const p of [...S.ps]){for(const c of mins[p.sym]||[]){if(c.t<=p.seen)continue;const stop=p.dir>0?Math.max(p.sl,p.liq):Math.min(p.sl,p.liq);
       if(p.dir>0?c.l<=stop:c.h>=stop){exit(S,p,stop,stop===p.liq?'Liquidation':'SL');break}
@@ -49,6 +55,6 @@ export default async()=>{const began=Date.now(),T=await tickers(),cache={};
    for(const [s,q] of Object.entries(S.wait)){const px=T[s]?.px;if(Date.now()>q.until)delete S.wait[s];else if(can(s)&&(q.dir>0?px<=q.level:px>=q.level)){open(S,s,q.dir,px,q.candle,'50% retrace');delete S.wait[s]}}
    for(const [s,g] of Object.entries(found)){if(!can(s))continue;if(g.names.length)open(S,s,g.dir,T[s].px,g.candle,g.names.join('+'));
     else S.wait[s]={dir:g.dir,level:(g.candle.o+g.candle.c)/2,candle:g.candle,until:Date.now()+3*MS[S.cfg.tf]}}
-   if(scanned)S.note=`Last scan ${new Date().toISOString().slice(11,16)} UTC: ${scanned} pairs, ${Object.keys(found).length} signals`})}
- return new Response('ok')};
+   if(ran){S.scan={id,done,hits};S.note=`Last scan ${new Date().toISOString().slice(11,16)} UTC: ${done} of ${total} pairs checked, ${hits} signals this candle`}})}
+}
 export const config={schedule:'* * * * *'};
