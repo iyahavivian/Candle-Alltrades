@@ -51,10 +51,10 @@ table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{padding:5px 7
 'use strict';
 const TF={'1m':60000,'5m':300000,'15m':900000};
 const PAIRS={BTCUSDT:80000,ETHUSDT:3000,SOLUSDT:150,XRPUSDT:2,DOGEUSDT:.15,BNBUSDT:700,ADAUSDT:.5,LINKUSDT:15};
-const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,max:10,lev:10,size:'risk',margin:5,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false};
+const DEF={scan:Object.keys(PAIRS),sym:'BTCUSDT',tf:'5m',mode:'live',start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,max:10,lev:10,size:'risk',margin:5,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false};
 const $=id=>document.getElementById(id);
-const fresh=cfg=>({cfg:{...DEF,...cfg},bal:cfg?.start??DEF.start,trades:[],ps:[],pending:null,running:false,paused:false,u:0});
-let S,user,key,synced=false,C=[],feed='',ws,timers=[],gen=0,lastMsg=0,pushT,note='Waiting for a closed candle',busy=false;
+const fresh=cfg=>({cfg:{...DEF,...cfg},bal:cfg?.start??DEF.start,trades:[],ps:[],pend:{},running:false,paused:false,u:0});
+let S,user,key,synced=false,C=[],D={},notes={},seenMsg={},feed='',ws,timers=[],gen=0,lastMsg=0,pushT,note='Waiting for a closed candle',busy=false;
 
 /* ---------- persistence and sync ---------- */
 function save(){S.u=Date.now();store();clearTimeout(pushT);pushT=setTimeout(push,1500)}
@@ -67,39 +67,44 @@ async function pull(){try{const res=await api(user,key);if(!res.ok)throw 0;const
  if(S.u>(r?.u||0))push()}catch(e){synced=false}return false}
 
 /* ---------- market data ---------- */
-async function rest(limit){const {sym,tf}=S.cfg;
+async function rest(sym,limit){const tf=S.cfg.tf;
  const r=await fetch(`https://api.bitget.com/api/v2/mix/market/candles?symbol=${sym}&productType=USDT-FUTURES&granularity=${tf}&limit=${limit}`,{signal:AbortSignal.timeout(7000)});
  const j=await r.json();if(!j.data?.length)throw 0;return j.data.map(row).sort((a,b)=>a.t-b.t)}
 const row=a=>({t:+a[0],o:+a[1],h:+a[2],l:+a[3],c:+a[4]});
-function simHistory(){const ms=TF[S.cfg.tf],now=Math.floor(Date.now()/ms)*ms;let p=S.ps[0]?.entry||PAIRS[S.cfg.sym];C=[];
- for(let i=150;i>=0;i--){const c={t:now-i*ms,o:p,h:p,l:p,c:p};for(let k=0;k<30;k++)simStep(c,30);p=c.c;C.push(c)}}
+function simHistory(sym){const ms=TF[S.cfg.tf],now=Math.floor(Date.now()/ms)*ms,old=D[sym]?.at(-1);if(old&&old.t>=now-ms)return;
+ let p=old?.c||S.ps.find(x=>x.sym===sym)?.entry||PAIRS[sym];const a=[];
+ for(let i=150;i>=0;i--){const c={t:now-i*ms,o:p,h:p,l:p,c:p};for(let k=0;k<30;k++)simStep(c,30);p=c.c;a.push(c)}D[sym]=a}
 let drift=0;
 function simStep(c,steps){if(Math.random()<.02)drift=(Math.random()-.5)*.6;
  const vol=.0015*Math.sqrt(TF[S.cfg.tf]/60000/steps);
  c.c*=1+vol*((Math.random()+Math.random()+Math.random()-1.5)*2+drift*.3);c.h=Math.max(c.h,c.c);c.l=Math.min(c.l,c.c)}
 function stopFeed(){gen++;timers.forEach(clearInterval);timers=[];if(ws){ws.onclose=null;ws.close();ws=null}}
-async function startFeed(){stopFeed();const g=gen;C=[];feed='Loading';note='Waiting for a closed candle';render();
- if(S.cfg.mode==='live'){try{const d=await rest(200);if(g!==gen)return;C=d;feed='Bitget live';catchUp();socket(g);
-   timers.push(setInterval(async()=>{if(Date.now()-lastMsg<5000||busy)return;busy=true;try{const d=await rest(3);if(g===gen){d.forEach(tick);feed='Bitget live (REST)'}}catch(e){feed='Reconnecting'}busy=false},2000));
-  }catch(e){if(g!==gen)return;
-   if(S.ps.some(p=>p.src==='live')){feed='Bitget unreachable, retrying';timers.push(setTimeout(startFeed,5000));render();return}
-   sim();}}
- else{if(S.ps.some(p=>p.src==='live'))S.cfg.mode='live';if(S.cfg.mode==='live')return startFeed();sim()}
- render()}
-function sim(){S.pending=null;feed='Simulated market';simHistory();timers.push(setInterval(()=>{const ms=TF[S.cfg.tf],t=Math.floor(Date.now()/ms)*ms;let c={...C[C.length-1]};
- if(t>c.t)c={t,o:c.c,h:c.c,l:c.c,c:c.c};simStep(c,ms/500);tick(c)},500))}
-function socket(g){const arg={instType:'USDT-FUTURES',channel:'candle'+S.cfg.tf,instId:S.cfg.sym};
- ws=new WebSocket('wss://ws.bitget.com/v2/ws/public');ws.onopen=()=>ws.send(JSON.stringify({op:'subscribe',args:[arg]}));
- ws.onmessage=e=>{if(g!==gen||e.data==='pong')return;const m=JSON.parse(e.data);if(!m.data)return;lastMsg=Date.now();feed='Bitget live';m.data.map(row).sort((a,b)=>a.t-b.t).forEach(tick)};
- ws.onclose=()=>setTimeout(()=>{if(g===gen)socket(g)},3000);
+const symbols=()=>[...new Set([S.cfg.sym,...S.cfg.scan,...S.ps.map(p=>p.sym)])];
+const view=()=>C=D[S.cfg.sym]||[];
+async function startFeed(){stopFeed();const g=gen,syms=symbols();feed='Loading';view();render();
+ if(S.cfg.mode!=='live'){sim(syms);view();render();return}
+ const res=await Promise.allSettled(syms.map(x=>rest(x,200)));if(g!==gen)return;
+ D={};res.forEach((r,i)=>{if(r.status==='fulfilled')D[syms[i]]=r.value});
+ const missing=S.ps.some(p=>p.src==='live'&&!D[p.sym]);
+ if(!Object.keys(D).length&&!missing){sim(syms);view();render();return}
+ feed='Bitget live';view();catchUp();socket(g,Object.keys(D));
+ if(missing||Object.keys(D).length<syms.length)timers.push(setTimeout(startFeed,30000));
+ timers.push(setInterval(async()=>{if(busy)return;busy=true;await Promise.all(Object.keys(D).filter(x=>Date.now()-(seenMsg[x]||0)>8000).map(async x=>{try{const d=await rest(x,3);if(g===gen)d.forEach(c=>tick(x,c))}catch(e){}}));busy=false},3000));render()}
+function sim(syms){S.pend={};feed='Simulated market';syms.forEach(simHistory);timers.push(setInterval(()=>{const ms=TF[S.cfg.tf],t=Math.floor(Date.now()/ms)*ms;for(const x of syms){if(!D[x])return;let c={...D[x].at(-1)};
+ if(t>c.t)c={t,o:c.c,h:c.c,l:c.c,c:c.c};simStep(c,ms/500);tick(x,c)}},500))}
+function socket(g,syms){const args=syms.map(instId=>({instType:'USDT-FUTURES',channel:'candle'+S.cfg.tf,instId}));
+ ws=new WebSocket('wss://ws.bitget.com/v2/ws/public');ws.onopen=()=>ws.send(JSON.stringify({op:'subscribe',args}));
+ ws.onmessage=e=>{if(g!==gen||e.data==='pong')return;const m=JSON.parse(e.data);if(!m.data)return;const x=m.arg.instId;seenMsg[x]=Date.now();m.data.map(row).sort((a,b)=>a.t-b.t).forEach(c=>tick(x,c))};
+ ws.onclose=()=>setTimeout(()=>{if(g===gen)socket(g,syms)},3000);
  const w=ws;timers.push(setInterval(()=>{if(w.readyState===1)w.send('ping')},25000))}
 /* apply candles missed while the app was closed to an open position (stop checked first) */
-function catchUp(){for(const p of [...S.ps])for(const c of C){if(c.t>p.seen&&S.ps.includes(p))check(p,c.l,c.h)}}
-function tick(c){const last=C[C.length-1];if(!last||c.t<last.t)return;
- if(c.t>last.t){if(c.t-last.t>TF[S.cfg.tf]*1.5){startFeed();return}C.push(c);if(C.length>300)C.shift();onClose()}else C[C.length-1]=c;
- const px=c.c;for(const p of [...S.ps]){p.seen=c.t;check(p,px,px)}
- const q=S.pending;if(q&&canEnter()&&(q.dir>0?px<=q.level:px>=q.level)){S.pending=null;open(q.dir,px,q.candle,'50% retrace')}
- render()}
+function catchUp(){for(const p of [...S.ps])for(const c of D[p.sym]||[]){if(c.t>p.seen&&S.ps.includes(p))check(p,c.l,c.h)}}
+let drawT;const later=()=>{if(!drawT)drawT=setTimeout(()=>{drawT=0;view();render()},250)};
+function tick(sym,c){const a=D[sym],last=a?.at(-1);if(!last||c.t<last.t)return;C=a;
+ if(c.t>last.t){if(c.t-last.t>TF[S.cfg.tf]*1.5){if(S.cfg.mode==='sim')D={};startFeed();return}a.push(c);if(a.length>300)a.shift();onClose(sym)}else a[a.length-1]=c;
+ const px=c.c;for(const p of [...S.ps])if(p.sym===sym){p.seen=c.t;check(p,px,px)}
+ const q=S.pend[sym];if(q&&canEnter()&&(q.dir>0?px<=q.level:px>=q.level)){delete S.pend[sym];open(sym,q.dir,px,q.candle,'50% retrace')}
+ view();later()}
 
 /* ---------- strategy ---------- */
 const body=c=>Math.abs(c.c-c.o),ratio=c=>c.h>c.l?body(c)/(c.h-c.l):0;
@@ -115,45 +120,47 @@ function evaluate(i){const f=S.cfg,c=C[i],p=C[i-1];if(i<50)return null;
  if(names.length+(imp?1:0)<f.need)return null;
  if(f.trend){const h=C.slice(Math.max(0,i-150),i+1),fast=ema(h,20),slow=ema(h,50);if((fast-slow)*dir<=0||(c.c-slow)*dir<=0)return{blocked:'Signal against trend'}}
  return{dir,names,candle:c}}
-function onClose(){const i=C.length-2;
- for(const p of [...S.ps])if(++p.bars>=S.cfg.hold)exit(p,C[i].c,'Time');
- if(S.pending&&--S.pending.ttl<0)S.pending=null;
- const s=evaluate(i);note=!s?'Waiting':s.blocked||'Triggered: '+(s.dir>0?'long ':'short ')+(s.names.join(' + ')||'50% retrace');
+function onClose(sym){const i=C.length-2;
+ for(const p of [...S.ps])if(p.sym===sym&&++p.bars>=S.cfg.hold)exit(p,C[i].c,'Time');
+ if(S.pend[sym]&&--S.pend[sym].ttl<0)delete S.pend[sym];
+ if(!S.cfg.scan.includes(sym))return;
+ const s=evaluate(i);notes[sym]=!s?'Waiting':s.blocked||'Triggered: '+(s.dir>0?'long ':'short ')+(s.names.join(' + ')||'50% retrace');
  if(!s||s.blocked||!canEnter())return;
- if(s.names.length)open(s.dir,C[i+1].o,s.candle,s.names.join('+'));
- else{S.pending={dir:s.dir,level:(s.candle.o+s.candle.c)/2,candle:s.candle,ttl:3};save()}}
+ if(s.names.length)open(sym,s.dir,C[i+1].o,s.candle,s.names.join('+'));
+ else{S.pend[sym]={dir:s.dir,level:(s.candle.o+s.candle.c)/2,candle:s.candle,ttl:3};save()}}
 const canEnter=()=>S.running&&!S.paused&&S.cfg.auto&&S.bal>1&&S.ps.length<S.cfg.max;
 
 /* ---------- paper execution ---------- */
-function open(dir,px,k,name){const f=S.cfg;
+function open(sym,dir,px,k,name){const f=S.cfg;
  let sl=f.sl==='open'?k.o:(dir>0?k.l:k.h);sl*=1-dir*f.buf/100;
  const dist=Math.max((px-sl)*dir,px*f.minStop/100);sl=px-dir*dist;
  const free=S.bal-S.ps.reduce((a,p)=>a+p.margin,0),lev=f.lev;
  let qty=f.size==='margin'?S.bal*f.margin/100*lev/px:S.bal*f.risk/100/(dist+px*f.fee/50);
- qty=Math.min(qty,free*lev/(px*(1+lev*f.fee/50)));if(!(qty*px>1)){note='Not enough free margin';return}
- S.ps.push({dir,entry:px,sl,tp:px+dir*dist*f.rr,liq:px*(1-dir*(1/lev-.005)),lev,margin:qty*px/lev,qty,name,time:Date.now(),sym:f.sym,src:feed.startsWith('Sim')?'sim':'live',bars:0,seen:C[C.length-1].t});save()}
+ qty=Math.min(qty,free*lev/(px*(1+lev*f.fee/50)));if(!(qty*px>1)){notes[sym]='Not enough free margin';return}
+ S.ps.push({dir,entry:px,sl,tp:px+dir*dist*f.rr,liq:px*(1-dir*(1/lev-.005)),lev,margin:qty*px/lev,qty,name,time:Date.now(),sym,src:feed.startsWith('Sim')?'sim':'live',bars:0,seen:D[sym].at(-1).t});save()}
 /* whichever of stop or liquidation is nearer to price triggers first */
 function check(p,lo,hi){const liq=p.liq??(p.dir>0?0:Infinity),stop=p.dir>0?Math.max(p.sl,liq):Math.min(p.sl,liq);
  if(p.dir>0?lo<=stop:hi>=stop)exit(p,stop,stop===liq?'Liquidation':'SL');else if(p.dir>0?hi>=p.tp:lo<=p.tp)exit(p,p.tp,'TP')}
 const pnl=(p,x)=>Math.max(-(p.margin??Infinity),(x-p.entry)*p.dir*p.qty-S.cfg.fee/100*(p.entry+x)*p.qty);
-function exit(p,px,why){const i=S.ps.indexOf(p);if(i<0)return;const g=why==='Liquidation'?-p.margin:pnl(p,px);S.bal+=g;S.ps.splice(i,1);S.trades.push({...p,exit:px,out:Date.now(),pnl:g,why});if(S.trades.length>500)S.trades.shift();save()}
-const closeAll=why=>[...S.ps].forEach(p=>exit(p,price(),why));
-const price=()=>C.length?C[C.length-1].c:0;
+function exit(p,px,why){const i=S.ps.indexOf(p);if(i<0||!px)return;const g=why==='Liquidation'?-p.margin:pnl(p,px);S.bal+=g;S.ps.splice(i,1);S.trades.push({...p,exit:px,out:Date.now(),pnl:g,why});if(S.trades.length>500)S.trades.shift();save()}
+const closeAll=why=>[...S.ps].forEach(p=>exit(p,price(p.sym),why));
+const price=(x=S.cfg.sym)=>D[x]?.at(-1).c||0;
+const live=p=>price(p.sym)?pnl(p,price(p.sym)):0;
 
 /* ---------- display ---------- */
 const fx=v=>v==null?'-':v.toFixed(v>100?2:v>1?4:5),money=v=>(v<0?'-$':'$')+Math.abs(v).toFixed(2),cls=v=>v>0?'u':v<0?'d':'';
 const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
 function render(){const T=S.trades,f=S.cfg,P=S.ps;
  let eq=f.start,peak=eq,dd=0,win=0,gp=0,gl=0;for(const t of T){eq+=t.pnl;peak=Math.max(peak,eq);dd=Math.max(dd,(peak-eq)/peak*100);if(t.pnl>0){win++;gp+=t.pnl}else gl-=t.pnl}
- const tot=S.bal-f.start,up=price()?P.reduce((a,p)=>a+pnl(p,price()),0):0;
- $('kpi').innerHTML=[['Paper balance',money(S.bal)],['Total PnL',`<i class="${cls(tot)}">${money(tot)} (${(tot/f.start*100).toFixed(1)}%)</i>`],['Win rate',T.length?(win/T.length*100).toFixed(0)+'%':'-'],['Profit factor',gl?(gp/gl).toFixed(2):'-'],['Max drawdown',dd.toFixed(1)+'%'],['Position',P.length?`<i class="${cls(up)}">${P.length}/${f.max} open ${money(up)}</i>`:S.pending?'Limit at '+fx(S.pending.level):'Flat']].map(a=>`<div><span>${a[0]}</span><b>${a[1]}</b></div>`).join('');
+ const tot=S.bal-f.start,up=P.reduce((a,p)=>a+live(p),0);
+ $('kpi').innerHTML=[['Paper balance',money(S.bal)],['Total PnL',`<i class="${cls(tot)}">${money(tot)} (${(tot/f.start*100).toFixed(1)}%)</i>`],['Win rate',T.length?(win/T.length*100).toFixed(0)+'%':'-'],['Profit factor',gl?(gp/gl).toFixed(2):'-'],['Max drawdown',dd.toFixed(1)+'%'],['Position',P.length?`<i class="${cls(up)}">${P.length}/${f.max} open ${money(up)}</i>`:'Flat']].map(a=>`<div><span>${a[0]}</span><b>${a[1]}</b></div>`).join('');
  $('start').textContent=S.running?'Stop bot':'Start bot';$('start').className=S.running?'stop':'go';
  $('pause').textContent=S.paused?'Resume entries':'Pause entries';
  $('status').textContent=`${f.sym} ${f.tf}, ${feed}, ${fx(price())}${synced?', synced':', not synced'}`;
  const a=C[C.length-1],b=C[C.length-2];
  if(b)$('rules').innerHTML='<tr><th>Candle</th><th>Forming</th><th>Last closed</th></tr>'+[['Open',c=>fx(c.o)],['High',c=>fx(c.h)],['Low',c=>fx(c.l)],['Close',c=>fx(c.c)],['Body size',c=>fx(body(c))],['Body / range',c=>(ratio(c)*100).toFixed(0)+'%']].map(r=>`<tr><td>${r[0]}</td><td>${r[1](a)}</td><td>${r[1](b)}</td></tr>`).join('');
- $('signal').textContent=note;
- const h=P.map((p,i)=>`<tr><td>${p.dir>0?'Long':'Short'} ${p.lev||10}x</td><td>${fx(p.entry)}</td><td>${fx(p.sl)}</td><td>${fx(p.tp)}</td><td>${fx(p.liq)}</td><td>${money(p.margin||0)}</td><td class="${cls(pnl(p,price()))}">${money(pnl(p,price()))}</td><td><button data-i="${i}">Close</button></td></tr>`).join('');
+ $('signal').innerHTML=f.scan.map(x=>`<b>${x}</b> ${fx(price(x))}: ${esc(S.pend[x]?'Limit at '+fx(S.pend[x].level):notes[x]||'Waiting')}`).join('<br>')||'No pairs selected for scanning';
+ const h=P.map((p,i)=>`<tr><td>${p.sym} ${p.dir>0?'Long':'Short'} ${p.lev||10}x</td><td>${fx(p.entry)}</td><td>${fx(p.sl)}</td><td>${fx(p.tp)}</td><td>${fx(p.liq)}</td><td>${money(p.margin||0)}</td><td class="${cls(live(p))}">${money(live(p))}</td><td><button data-i="${i}">Close</button></td></tr>`).join('');
  const html=h?'<tr><th>Open trade</th><th>Entry</th><th>Stop</th><th>Target</th><th>Liquidation</th><th>Margin</th><th>PnL</th><th></th></tr>'+h:'<tr><td>No open trades</td></tr>';
  if($('open').innerHTML!==html)$('open').innerHTML=html;
  $('log').innerHTML='<tr><th>Time</th><th>Pair</th><th>Strategy</th><th>Side</th><th>Lev.</th><th>Entry</th><th>Exit</th><th>Stop</th><th>Target</th><th>PnL</th><th>Reason</th></tr>'+(T.slice(-50).reverse().map(t=>`<tr><td>${new Date(t.out).toLocaleString()}</td><td>${esc(t.sym)}</td><td>${esc(t.name)}</td><td>${t.dir>0?'Long':'Short'}</td><td>${t.lev||10}x</td><td>${fx(t.entry)}</td><td>${fx(t.exit)}</td><td>${fx(t.sl)}</td><td>${fx(t.tp)}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td>${esc(t.why)}</td></tr>`).join('')||'<tr><td colspan="11">No trades yet. Press Start bot, or Buy or Sell.</td></tr>');
@@ -161,7 +168,7 @@ function render(){const T=S.trades,f=S.cfg,P=S.ps;
 function draw(){const cv=$('cv'),W=cv.clientWidth,H=cv.clientHeight,r=devicePixelRatio||1;if(!W||!C.length)return;
  cv.width=W*r;cv.height=H*r;const g=cv.getContext('2d');g.scale(r,r);g.font='11px system-ui';
  const n=Math.min(C.length,W<500?45:90),V=C.slice(-n),sw=swings(C.length-1),step=(W-64)/n;
- const lv=[['Swing high',sw.hi,'#8ea4b8'],['Swing low',sw.lo,'#8ea4b8']];for(const p of S.ps)lv.push(['Entry',p.entry,'#eab54e'],['Stop',p.sl,'#f06b5e'],['Target',p.tp,'#2fc29b']);
+ const lv=[['Swing high',sw.hi,'#8ea4b8'],['Swing low',sw.lo,'#8ea4b8']];for(const p of S.ps.filter(p=>p.sym===S.cfg.sym))lv.push(['Entry',p.entry,'#eab54e'],['Stop',p.sl,'#f06b5e'],['Target',p.tp,'#2fc29b']);
  let hi=Math.max(...V.map(c=>c.h),...lv.map(l=>l[1])),lo=Math.min(...V.map(c=>c.l),...lv.map(l=>l[1]));const pad=(hi-lo)*.07;hi+=pad;lo-=pad;
  const y=v=>(hi-v)/(hi-lo)*H,x=i=>i*step+step/2;
  V.forEach((c,i)=>{g.fillStyle=g.strokeStyle=c.c>=c.o?'#2fc29b':'#f06b5e';g.beginPath();g.moveTo(x(i),y(c.h));g.lineTo(x(i),y(c.l));g.stroke();g.fillRect(x(i)-step*.32,y(Math.max(c.o,c.c)),step*.64,Math.max(1,Math.abs(y(c.o)-y(c.c))))});
@@ -175,33 +182,22 @@ function settings(){const f=S.cfg;
  const num=(k,l)=>`<label>${l}<input type="number" step="any" min="0" data-k="${k}" value="${+f[k]}"></label>`,
  sel=(k,l,o)=>`<label>${l}<select data-k="${k}">${o.map(([v,t])=>`<option value="${v}"${String(f[k])===String(v)?' selected':''}>${t}</option>`).join('')}</select></label>`,
  chk=(k,l)=>`<label class="c"><input type="checkbox" data-k="${k}"${f[k]?' checked':''}>${l}</label>`;
- $('set').innerHTML=sel('sym','Pair',Object.keys(PAIRS).map(k=>[k,k]))+sel('tf','Timeframe',Object.keys(TF).map(k=>[k,k]))+sel('mode','Market data',[['live','Bitget live'],['sim','Simulated']])
+ $('set').innerHTML=sel('sym','Chart pair',Object.keys(PAIRS).map(k=>[k,k]))+sel('tf','Timeframe',Object.keys(TF).map(k=>[k,k]))+sel('mode','Market data',[['live','Bitget live'],['sim','Simulated']])
  +num('start','Start balance $')+num('risk','Risk per trade %')+sel('sl','Stop from',[['extreme','Candle extreme'],['open','Candle open']])+num('buf','Stop buffer %')+num('minStop','Minimum stop %')+num('rr','Reward per 1 risk')+num('fee','Fee per side %')+num('n','Swing candles')+num('hold','Max candles held')+num('max','Max open trades (1-10)')+sel('lev','Leverage',[1,2,3,5,10,20,25,50,75,100].map(v=>[v,v+'x']))+sel('size','Position size',[['risk','By risk %'],['margin','By margin %']])+num('margin','Margin per trade %')+sel('need','Signals required',[[1,'Any one'],[2,'Any two']])
- +chk('auto','Auto-trade')+chk('trend','Trade with trend only')+chk('bos','Break of structure')+chk('engulf','Engulfing body')+chk('retrace','50% retracement')+chk('maru','Marubozu')}
-$('set').onchange=e=>{const t=e.target,k=t.dataset.k;if(!k)return;
+ +Object.keys(PAIRS).map(x=>`<label class="c"><input type="checkbox" data-scan="${x}"${f.scan.includes(x)?' checked':''}>Scan ${x.replace('USDT','')}</label>`).join('')+chk('auto','Auto-trade')+chk('trend','Trade with trend only')+chk('bos','Break of structure')+chk('engulf','Engulfing body')+chk('retrace','50% retracement')+chk('maru','Marubozu')}
+$('set').onchange=e=>{const t=e.target,k=t.dataset.k,x=t.dataset.scan;
+ if(x){S.cfg.scan=t.checked?[...S.cfg.scan,x]:S.cfg.scan.filter(y=>y!==x);delete S.pend[x];save();startFeed();return}
+ if(!k)return;
  let v=t.type==='checkbox'?t.checked:t.type==='number'||k==='need'||k==='lev'?Math.max(0,+t.value||0):t.value;
  if(['n','hold','start','rr'].includes(k))v=Math.max(k==='n'?2:k==='rr'?.5:1,v);
  if(k==='max')v=Math.min(10,Math.max(1,Math.round(v)));
- const market=['sym','tf','mode'].includes(k);
+ const market=['tf','mode'].includes(k);
  if(market)closeAll('Manual');
  if(k==='start'&&!S.trades.length&&!S.ps.length)S.bal=v;
- S.cfg[k]=v;S.pending=null;save();settings();if(market)startFeed();else render()};
-$('start').onclick=async()=>{if(S.running){closeAll('Manual');S.running=false;S.pending=null}else{if(await pull()){settings();await startFeed()}S.running=true;S.paused=false;navigator.wakeLock?.request('screen').catch(()=>{})}save();render()};
-$('pause').onclick=()=>{S.paused=!S.paused;S.pending=null;save();render()};
-function manual(d){if(!C.length||feed==='Loading'||S.ps.length>=S.cfg.max||S.bal<=1)return;const c=C[C.length-2];S.pending=null;open(d,price(),c,'Manual');render()}
+ S.cfg[k]=v;S.pend={};if(market){D={};notes={}}save();settings();if(market||(k==='sym'&&!D[v]))startFeed();else{view();render()}};
+$('start').onclick=async()=>{if(S.running){closeAll('Manual');S.running=false;S.pend={}}else{if(await pull()){settings();await startFeed()}S.running=true;S.paused=false;navigator.wakeLock?.request('screen').catch(()=>{})}save();render()};
+$('pause').onclick=()=>{S.paused=!S.paused;S.pend={};save();render()};
+function manual(d){if(!C.length||feed==='Loading'||S.ps.length>=S.cfg.max||S.bal<=1)return;const c=C[C.length-2];open(S.cfg.sym,d,price(),c,'Manual');render()}
 $('buy').onclick=()=>manual(1);$('sell').onclick=()=>manual(-1);
 $('close').onclick=()=>{if(C.length){closeAll('Manual');render()}};
-$('open').onclick=e=>{const p=S.ps[e.target.dataset.i];if(p&&C.length){exit(p,price(),'Manual');render()}};
-$('reset').onclick=()=>{if(!confirm('Erase balance and trade history for this account?'))return;S=fresh(S.cfg);save();startFeed()};
-
-async function sha(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
-async function signIn(u,k){user=u;key=k;S=fresh();
- try{const x=JSON.parse(localStorage.getItem('pt_'+u));if(x)adopt(x)}catch(e){}
- await pull();$('login').hidden=true;$('app').hidden=false;settings();startFeed()}
-$('signin').onclick=async()=>{const u=$('user').value.trim().toLowerCase(),k=await sha(u+':'+$('pass').value),err=t=>$('err').textContent=t;
- let ok;try{const r=await api(u,k);if(r.status===401)return err('Wrong username or password');ok=r.ok}catch(e){}
- try{if(ok)localStorage.setItem('pt_key_'+u,k);else if(localStorage.getItem('pt_key_'+u)!==k)return err('Cannot reach the sync server. Deploy to Netlify, then try again.');
-  localStorage.setItem('pt_session',JSON.stringify([u,k]))}catch(e){if(!ok)return err('Cannot sign in offline')}
- signIn(u,k)};
-$('pass').onkeydown=e=>{if(e.key==='Enter')$('signin').click()};
-$('logout').onclick=async()=>{S.running=false;save();await p
+$('open').onclick=e=>{const p=S.ps[e.target.dataset.i];if(p){exit(p,price(p.sym),'Manual');render(
