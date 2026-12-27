@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d1520"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icon-192.png">
+<title>Alltrades Paper Simulator</title>
+<style>
+:root{--bg:#0d1520;--panel:#142131;--line:#263a50;--text:#e3edf5;--mute:#8ea4b8;--up:#2fc29b;--dn:#f06b5e;--amb:#eab54e;color-scheme:dark}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:env(safe-area-inset-top) 10px env(safe-area-inset-bottom)}
+header,.bar,.set{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+h1{font-size:18px;margin:0 auto 0 0}.sim{color:var(--amb);border:1px solid var(--amb);padding:2px 8px;border-radius:4px;font-size:12px}
+button,select,input{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 11px}
+button{cursor:pointer}.go{background:#17654f}.stop{background:#7d312c}:focus-visible{outline:2px solid var(--amb)}
+.set label{display:flex;flex-direction:column;font-size:12px;color:var(--mute)}.set input[type=number]{width:96px}.set input[type=url]{width:240px}
+.set label.c{flex-direction:row;gap:5px;color:var(--text);font-size:13px}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));border-block:1px solid var(--line)}
+.kpi div{padding:8px}.kpi b{display:block;font-size:19px}.kpi span{color:var(--mute);font-size:12px}
+.main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:10px;margin-top:10px}@media(max-width:800px){.main{grid-template-columns:minmax(0,1fr)}}
+canvas{width:100%;height:440px;background:var(--panel);border-radius:8px;display:block}
+.box{background:var(--panel);border-radius:8px;padding:10px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{padding:5px 7px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}
+.u{color:var(--up)}.d{color:var(--dn)}
+#login{max-width:340px;margin:12vh auto;display:flex;flex-direction:column;gap:10px}
+</style></head><body>
+
+<div id="login">
+<h1>Alltrades paper simulator</h1><span class="sim">Simulation only. No real money, no brokerage orders.</span>
+<input id="user" placeholder="Username" autocomplete="username">
+<input id="pass" type="password" placeholder="Password" autocomplete="current-password">
+<button class="go" id="signin">Sign in</button><div id="err" class="d"></div>
+</div>
+
+<div id="app" hidden>
+<header><h1>Alltrades</h1><span class="sim">Paper trading / simulation only</span><button id="install">Install app</button><button id="logout">Sign out</button></header>
+<div class="bar">
+<button class="go" id="start">Start bot</button><button id="pause">Pause entries</button>
+<button class="go" id="buy">Buy</button><button class="stop" id="sell">Sell</button><button id="close">Close position</button><button id="reset">Reset account</button>
+<span id="status" style="color:var(--mute)"></span>
+</div>
+<div class="kpi" id="kpi"></div>
+<div class="main">
+<div><canvas id="cv"></canvas><div id="count" style="text-align:right;color:var(--amb)"></div></div>
+<div class="box"><table id="rules"></table><p id="signal"></p></div>
+</div>
+<div class="set" id="set"></div>
+<div class="box"><table id="log"></table></div>
+</div>
+
+<script>
+'use strict';
+const TF={'1m':60000,'5m':300000,'15m':900000};
+const PAIRS={BTCUSDT:80000,ETHUSDT:3000,SOLUSDT:150,XRPUSDT:2,DOGEUSDT:.15,BNBUSDT:700,ADAUSDT:.5,LINKUSDT:15};
+const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false};
+const $=id=>document.getElementById(id);
+const fresh=cfg=>({cfg:{...DEF,...cfg},bal:cfg?.start??DEF.start,trades:[],pos:null,pending:null,running:false,paused:false,u:0});
+let S,user,key,synced=false,C=[],feed='',ws,timers=[],gen=0,lastMsg=0,pushT,note='Waiting for a closed candle',busy=false;
+
+/* ---------- persistence and sync ---------- */
+function save(){S.u=Date.now();store();clearTimeout(pushT);pushT=setTimeout(push,1500)}
+function store(){try{localStorage.setItem('pt_'+user,JSON.stringify(S))}catch(e){}}
+const api=(u,k,opt={})=>fetch('/api/sync',{...opt,cache:'no-store',headers:{'x-user':u,'x-key':k},signal:AbortSignal.timeout(8000)});
+async function push(){try{const r=await api(user,key,{method:'PUT',body:JSON.stringify({u:S.u,s:JSON.stringify(S)})});synced=r.ok}catch(e){synced=false}}
+function adopt(x){S=Object.assign(fresh(x.cfg),x);S.trades=S.trades||[]}
+async function pull(){try{const res=await api(user,key);if(!res.ok)throw 0;const r=await res.json();synced=true;
+ if(r&&r.u>S.u){adopt(JSON.parse(r.s));S.running=false;store();return true}
+ if(S.u>(r?.u||0))push()}catch(e){synced=false}return false}
+
+/* ---------- market data ---------- */
+async function rest(limit){const {sym,tf}=S.cfg;
+ const r=await fetch(`https://api.bitget.com/api/v2/mix/market/candles?symbol=${sym}&productType=USDT-FUTURES&granularity=${tf}&limit=${limit}`,{signal:AbortSignal.timeout(7000)});
+ const j=await r.json();if(!j.data?.length)throw 0;return j.data.map(row).sort((a,b)=>a.t-b.t)}
+const row=a=>({t:+a[0],o:+a[1],h:+a[2],l:+a[3],c:+a[4]});
+function simHistory(){const ms=TF[S.cfg.tf],now=Math.floor(Date.now()/ms)*ms;let p=S.pos?.entry||PAIRS[S.cfg.sym];C=[];
+ for(let i=150;i>=0;i--){const c={t:now-i*ms,o:p,h:p,l:p,c:p};for(let k=0;k<30;k++)simStep(c,30);p=c.c;C.push(c)}}
+let drift=0;
+function simStep(c,steps){if(Math.random()<.02)drift=(Math.random()-.5)*.6;
+ const vol=.0015*Math.sqrt(TF[S.cfg.tf]/60000/steps);
+ c.c*=1+vol*((Math.random()+Math.random()+Math.random()-1.5)*2+drift*.3);c.h=Math.max(c.h,c.c);c.l=Math.min(c.l,c.c)}
+function stopFeed(){gen++;timers.forEach(clearInterval);timers=[];if(ws){ws.onclose=null;ws.close();ws=null}}
+async function startFeed(){stopFeed();const g=gen;C=[];feed='Loading';note='Waiting for a closed candle';render();
+ if(S.cfg.mode==='live'){try{const d=await rest(200);if(g!==gen)return;C=d;feed='Bitget live';catchUp();socket(g);
+   timers.push(setInterval(async()=>{if(Date.now()-lastMsg<5000||busy)return;busy=true;try{const d=await rest(3);if(g===gen){d.forEach(tick);feed='Bitget live (REST)'}}catch(e){feed='Reconnecting'}busy=false},2000));
+  }catch(e){if(g!==gen)return;
+   if(S.pos&&S.pos.src==='live'){feed='Bitget unreachable, retrying';timers.push(setTimeout(startFeed,5000));render();return}
+   sim();}}
+ else{if(S.pos&&S.pos.src==='live')S.cfg.mode='live';if(S.cfg.mode==='live')return startFeed();sim()}
+ render()}
+function sim(){S.pending=null;feed='Simulated market';simHistory();timers.push(setInterval(()=>{const ms=TF[S.cfg.tf],t=Math.floor(Date.now()/ms)*ms;let c={...C[C.length-1]};
+ if(t>c.t)c={t,o:c.c,h:c.c,l:c.c,c:c.c};simStep(c,ms/500);tick(c)},500))}
+function socket(g){const arg={instType:'USDT-FUTURES',channel:'candle'+S.cfg.tf,instId:S.cfg.sym};
+ ws=new WebSocket('wss://ws.bitget.com/v2/ws/public');ws.onopen=()=>ws.send(JSON.stringify({op:'subscribe',args:[arg]}));
+ ws.onmessage=e=>{if(g!==gen||e.data==='pong')return;const m=JSON.parse(e.data);if(!m.data)return;lastMsg=Date.now();feed='Bitget live';m.data.map(row).sort((a,b)=>a.t-b.t).forEach(tick)};
+ ws.onclose=()=>setTimeout(()=>{if(g===gen)socket(g)},3000);
+ const w=ws;timers.push(setInterval(()=>{if(w.readyState===1)w.send('ping')},25000))}
+/* apply candles missed while the app was closed to an open position (stop checked first) */
+function catchUp(){const p=S.pos;if(!p)return;for(const c of C){if(c.t>p.seen){check(c.l,c.h,c.c);if(!S.pos)return}}}
+function tick(c){const last=C[C.length-1];if(!last||c.t<last.t)return;
+ if(c.t>last.t){if(c.t-last.t>TF[S.cfg.tf]*1.5){startFeed();return}C.push(c);if(C.length>300)C.shift();onClose()}else C[C.length-1]=c;
+ const px=c.c;if(S.pos){S.pos.seen=c.t;check(px,px,px)}
+ const q=S.pending;if(q&&!S.pos&&canEnter()&&(q.dir>0?px<=q.level:px>=q.level)){S.pending=null;open(q.dir,px,q.candle,'50% retrace')}
+ render()}
+
+/* ---------- strategy ---------- */
+const body=c=>Math.abs(c.c-c.o),ratio=c=>c.h>c.l?body(c)/(c.h-c.l):0;
+const ema=(a,n)=>a.reduce((e,c)=>e+(c.c-e)*2/(n+1),a[0].c);
+function swings(i){const w=C.slice(Math.max(0,i-S.cfg.n),i);return{hi:Math.max(...w.map(c=>c.h)),lo:Math.min(...w.map(c=>c.l))}}
+function evaluate(i){const f=S.cfg,c=C[i],p=C[i-1];if(i<50)return null;
+ const dir=Math.sign(c.c-c.o);if(!dir)return null;
+ const sw=swings(i),avg=C.slice(i-20,i).reduce((s,x)=>s+body(x),0)/20,names=[];
+ if(f.bos&&ratio(c)>=.5&&(dir>0?c.c>sw.hi&&p.c<=sw.hi:c.c<sw.lo&&p.c>=sw.lo))names.push('BOS');
+ if(f.engulf&&Math.sign(p.c-p.o)===-dir&&body(c)>body(p)&&(c.o-p.c)*dir<=c.c*1e-4&&(c.c-p.o)*dir>=0)names.push('Engulfing');
+ if(f.maru&&ratio(c)>=.75&&body(c)>avg)names.push('Marubozu');
+ const imp=f.retrace&&ratio(c)>=.7&&body(c)>avg;
+ if(names.length+(imp?1:0)<f.need)return null;
+ if(f.trend){const h=C.slice(Math.max(0,i-150),i+1),fast=ema(h,20),slow=ema(h,50);if((fast-slow)*dir<=0||(c.c-slow)*dir<=0)return{blocked:'Signal against trend'}}
+ return{dir,names,candle:c}}
+function onClose(){const i=C.length-2;
+ if(S.pos&&++S.pos.bars>=S.cfg.hold)exit(C[i].c,'Time');
+ if(S.pending&&--S.pending.ttl<0)S.pending=null;
+ const s=evaluate(i);note=!s?'Waiting':s.blocked||'Triggered: '+(s.dir>0?'long ':'short ')+(s.names.join(' + ')||'50% retrace');
+ if(!s||s.blocked||S.pos||!canEnter())return;
+ if(s.names.length)open(s.dir,C[i+1].o,s.candle,s.names.join('+'));
+ else{S.pending={dir:s.dir,level:(s.candle.o+s.candle.c)/2,candle:s.candle,ttl:3};save()}}
+const canEnter=()=>S.running&&!S.paused&&S.cfg.auto&&S.bal>1;
+
+/* ---------- paper execution ---------- */
+function open(dir,px,k,name){const f=S.cfg;
+ let sl=f.sl==='open'?k.o:(dir>0?k.l:k.h);sl*=1-dir*f.buf/100;
+ const dist=Math.max((px-sl)*dir,px*f.minStop/100);sl=px-dir*dist;
+ const qty=Math.min(S.bal*f.risk/100/(dist+px*f.fee/50),S.bal*10/px);
+ S.pos={dir,entry:px,sl,tp:px+dir*dist*f.rr,qty,name,time:Date.now(),sym:f.sym,src:feed.startsWith('Sim')?'sim':'live',bars:0,seen:C[C.length-1].t};save()}
+function check(lo,hi){const p=S.pos;if(!p)return;
+ if(p.dir>0?lo<=p.sl:hi>=p.sl)exit(p.sl,'SL');else if(p.dir>0?hi>=p.tp:lo<=p.tp)exit(p.tp,'TP')}
+const pnl=(p,x)=>(x-p.entry)*p.dir*p.qty-S.cfg.fee/100*(p.entry+x)*p.qty;
+function exit(px,why){const p=S.pos;if(!p)return;const g=pnl(p,px);S.bal+=g;S.trades.push({...p,exit:px,out:Date.now(),pnl:g,why});if(S.trades.length>500)S.trades.shift();S.pos=null;save()}
+const price=()=>C.length?C[C.length-1].c:0;
+
+/* ---------- display ---------- */
+const fx=v=>v==null?'-':v.toFixed(v>100?2:v>1?4:5),money=v=>(v<0?'-$':'$')+Math.abs(v).toFixed(2),cls=v=>v>0?'u':v<0?'d':'';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+function render(){const T=S.trades,f=S.cfg,p=S.pos;
+ let eq=f.start,peak=eq,dd=0,win=0,gp=0,gl=0;for(const t of T){eq+=t.pnl;peak=Math.max(peak,eq);dd=Math.max(dd,(peak-eq)/peak*100);if(t.pnl>0){win++;gp+=t.pnl}else gl-=t.pnl}
+ const tot=S.bal-f.start,up=p&&price()?pnl(p,price()):0;
+ $('kpi').innerHTML=[['Paper balance',money(S.bal)],['Total PnL',`<i class="${cls(tot)}">${money(tot)} (${(tot/f.start*100).toFixed(1)}%)</i>`],['Win rate',T.length?(win/T.length*100).toFixed(0)+'%':'-'],['Profit factor',gl?(gp/gl).toFixed(2):'-'],['Max drawdown',dd.toFixed(1)+'%'],['Position',p?`<i class="${cls(up)}">${p.dir>0?'Long':'Short'} ${money(up)}</i>`:S.pending?'Limit at '+fx(S.pending.level):'Flat']].map(a=>`<div><span>${a[0]}</span><b>${a[1]}</b></div>`).join('');
+ $('start').textContent=S.running?'Stop bot':'Start bot';$('start').className=S.running?'stop':'go';
+ $('pause').textContent=S.paused?'Resume entries':'Pause entries';
+ $('status').textContent=`${f.sym} ${f.tf}, ${feed}, ${fx(price())}${synced?', synced':', not synced'}`;
+ const a=C[C.length-1],b=C[C.length-2];
+ if(b)$('rules').innerHTML='<tr><th>Candle</th><th>Forming</th><th>Last closed</th></tr>'+[['Open',c=>fx(c.o)],['High',c=>fx(c.h)],['Low',c=>fx(c.l)],['Close',c=>fx(c.c)],['Body size',c=>fx(body(c))],['Body / range',c=>(ratio(c)*100).toFixed(0)+'%']].map(r=>`<tr><td>${r[0]}</td><td>${r[1](a)}</td><td>${r[1](b)}</td></tr>`).join('');
+ $('signal').textContent=note;
+ $('log').innerHTML='<tr><th>Time</th><th>Pair</th><th>Strategy</th><th>Side</th><th>Entry</th><th>Exit</th><th>Stop</th><th>Target</th><th>PnL</th><th>Reason</th></tr>'+(T.slice(-50).reverse().map(t=>`<tr><td>${new Date(t.out).toLocaleString()}</td><td>${esc(t.sym)}</td><td>${esc(t.name)}</td><td>${t.dir>0?'Long':'Short'}</td><td>${fx(t.entry)}</td><td>${fx(t.exit)}</td><td>${fx(t.sl)}</td><td>${fx(t.tp)}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td>${esc(t.why)}</td></tr>`).join('')||'<tr><td colspan="10">No trades yet. Press Start bot, or Buy or Sell.</td></tr>');
+ draw()}
+function draw(){const cv=$('cv'),W=cv.clientWidth,H=cv.clientHeight,r=devicePixelRatio||1;if(!W||!C.length)return;
+ cv.width=W*r;cv.height=H*r;const g=cv.getContext('2d');g.scale(r,r);g.font='11px system-ui';
+ const n=Math.min(C.length,W<500?45:90),V=C.slice(-n),p=S.pos,sw=swings(C.length-1),step=(W-64)/n;
+ const lv=[['Swing high',sw.hi,'#8ea4b8'],['Swing low',sw.lo,'#8ea4b8']];if(p)lv.push(['Entry',p.entry,'#eab54e'],['Stop',p.sl,'#f06b5e'],['Target',p.tp,'#2fc29b']);
+ let hi=Math.max(...V.map(c=>c.h),...lv.map(l=>l[1])),lo=Math.min(...V.map(c=>c.l),...lv.map(l=>l[1]));const pad=(hi-lo)*.07;hi+=pad;lo-=pad;
+ const y=v=>(hi-v)/(hi-lo)*H,x=i=>i*step+step/2;
+ V.forEach((c,i)=>{g.fillStyle=g.strokeStyle=c.c>=c.o?'#2fc29b':'#f06b5e';g.beginPath();g.moveTo(x(i),y(c.h));g.lineTo(x(i),y(c.l));g.stroke();g.fillRect(x(i)-step*.32,y(Math.max(c.o,c.c)),step*.64,Math.max(1,Math.abs(y(c.o)-y(c.c))))});
+ for(const [name,v,col] of lv){g.strokeStyle=g.fillStyle=col;g.setLineDash([5,4]);g.beginPath();g.moveTo(0,y(v));g.lineTo(W-64,y(v));g.stroke();g.setLineDash([]);g.fillText(fx(v),W-60,y(v)+4);g.fillText(name,4,y(v)-3)}
+ const mark=(time,v,l)=>{const i=V.findIndex(c=>time>=c.t&&time<c.t+TF[S.cfg.tf]);if(i<0)return;g.fillStyle=l==='B'?'#2fc29b':'#f06b5e';g.font='bold 13px system-ui';g.fillText(l,x(i)-4,y(v)+(l==='B'?18:-10));g.font='11px system-ui'};
+ for(const t of [...S.trades,...(p?[p]:[])])if(t.sym===S.cfg.sym&&(t.src==='sim')===feed.startsWith('Sim')){mark(t.time,t.entry,t.dir>0?'B':'S');if(t.out)mark(t.out,t.exit,t.dir>0?'S':'B')}}
+setInterval(()=>{if(!S)return;const ms=TF[S.cfg.tf],s=Math.ceil((ms-Date.now()%ms)/1000);$('count').textContent=`Next candle close in ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`},500);
+
+/* ---------- controls ---------- */
+function settings(){const f=S.cfg;
+ const num=(k,l)=>`<label>${l}<input type="number" step="any" min="0" data-k="${k}" value="${+f[k]}"></label>`,
+ sel=(k,l,o)=>`<label>${l}<select data-k="${k}">${o.map(([v,t])=>`<option value="${v}"${String(f[k])===String(v)?' selected':''}>${t}</option>`).join('')}</select></label>`,
+ chk=(k,l)=>`<label class="c"><input type="checkbox" data-k="${k}"${f[k]?' checked':''}>${l}</label>`;
+ $('set').innerHTML=sel('sym','Pair',Object.keys(PAIRS).map(k=>[k,k]))+sel('tf','Timeframe',Object.keys(TF).map(k=>[k,k]))+sel('mode','Market data',[['live','Bitget live'],['sim','Simulated']])
+ +num('start','Start balance $')+num('risk','Risk per trade %')+sel('sl','Stop from',[['extreme','Candle extreme'],['open','Candle open']])+num('buf','Stop buffer %')+num('minStop','Minimum stop %')+num('rr','Reward per 1 risk')+num('fee','Fee per side %')+num('n','Swing candles')+num('hold','Max candles held')+sel('need','Signals required',[[1,'Any one'],[2,'Any two']])
+ +chk('auto','Auto-trade')+chk('trend','Trade with trend only')+chk('bos','Break of structure')+chk('engulf','Engulfing body')+chk('retrace','50% retracement')+chk('maru','Marubozu')}
+$('set').onchange=e=>{const t=e.target,k=t.dataset.k;if(!k)return;
+ let v=t.type==='checkbox'?t.checked:t.type==='number'||k==='need'?Math.max(0,+t.value||0):t.value;
+ if(['n','hold','start','rr'].includes(k))v=Math.max(k==='n'?2:k==='rr'?.5:1,v);
+ const market=['sym','tf','mode'].includes(k);
+ if(market&&S.pos){exit(price(),'Manual')}
+ if(k==='start'&&!S.trades.length&&!S.pos)S.bal=v;
+ S.cfg[k]=v;S.pending=null;save();settings();if(market)startFeed();else render()};
+$('start').onclick=async()=>{if(S.running){exit(price(),'Manual');S.running=false;S.pending=null}else{if(await pull()){settings();await startFeed()}S.running=true;S.paused=false;navigator.wakeLock?.request('screen').catch(()=>{})}save();render()};
+$('pause').onclick=()=>{S.paused=!S.paused;S.pending=null;save();render()};
+function manual(d){if(!C.length||feed==='Loading'||S.pos||S.bal<=1)return;const c=C[C.length-2];S.pending=null;open(d,price(),c,'Manual');render()}
+$('buy').onclick=()=>manual(1);$('sell').onclick=()=>manual(-1);
+$('close').onclick=()=>{if(S.pos&&C.length){exit(price(),'Manual');render()}};
+$('reset').onclick=()=>{if(!confirm('Erase balance and trade history for this account?'))return;S=fresh(S.cfg);save();startFeed()};
+
+async function sha(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+async function signIn(u,k){user=u;key=k;S=fresh();
+ try{const x=JSON.parse(localStorage.getItem('pt_'+u));if(x)adopt(x)}catch(e){}
+ await pull();$('login').hidden=true;$('app').hidden=false;settings();startFeed()}
+$('signin').onclick=async()=>{const u=$('user').value.trim().toLowerCase(),k=await sha(u+':'+$('pass').value),err=t=>$('err').textContent=t;
+ let ok;try{const r=await api(u,k);if(r.status===401)return err('Wrong username or password');ok=r.ok}catch(e){}
+ try{if(ok)localStorage.setItem('pt_key_'+u,k);else if(localStorage.getItem('pt_key_'+u)!==k)return err('Cannot reach the sync server. Deploy to Netlify, then try again.');
+  localStorage.setItem('pt_session',JSON.stringify([u,k]))}catch(e){if(!ok)return err('Cannot sign in offline')}
+ signIn(u,k)};
+$('pass').onkeydown=e=>{if(e.key==='Enter')$('signin').click()};
+$('logout').onclick=async()=>{S.running=false;save();await push();try{localStorage.removeItem('pt_session')}catch(e){}location.reload()};
+try{const s=JSON.parse(localStorage.getItem('pt_session'));if(s)signIn(...s)}catch(e){}
+/* other devices: refresh while this one is not running the bot */
+setInterval(async()=>{if(S&&!S.running&&!document.hidden&&await pull()){settings();startFeed()}},60000);
+addEventListener('resize',()=>S&&draw());
+
+/* ---------- PWA ---------- */
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
+let prompt_;addEventListener('beforeinstallprompt',e=>{e.preventDefault();prompt_=e});
+$('install').onclick=async()=>{if(prompt_){prompt_.prompt();await prompt_.userChoice;prompt_=null}else alert('To install: on iPhone use Share, then Add to Home Screen. On Android or desktop use the browser menu, then Install app.')};
+addEventListener('appinstalled',()=>$('install').hidden=true);
+</script></body></html>
