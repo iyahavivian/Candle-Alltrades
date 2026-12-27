@@ -1,26 +1,31 @@
-import { getStore } from "@netlify/blobs";
 import { createHash } from "node:crypto";
+import { DEF, users, read, update, fresh, open, exit, tickers, candles } from "./bot.mjs";
 
 export default async (req) => {
-  // Logins come from Netlify environment variables: USER1, PASS1, USER2, PASS2
-  const env = process.env;
   const user = (req.headers.get("x-user") || "").toLowerCase();
-  const sha = (t) => createHash("sha256").update(t).digest("hex");
-  const match = [[env.USER1, env.PASS1], [env.USER2, env.PASS2]].some(([name, pass]) =>
-    name && pass && name.trim().toLowerCase() === user && req.headers.get("x-key") === sha(`${user}:${pass}`));
-  if (!match) return new Response("Unauthorized", { status: 401 });
-  const store = getStore({ name: "paper", consistency: "strong" });
-  const saved = await store.get(user, { type: "json" });
-  if (req.method === "GET") return Response.json(saved);
-  if (req.method !== "PUT") return new Response("Method not allowed", { status: 405 });
-  const text = await req.text();
-  if (text.length > 1e6) return new Response("Too large", { status: 413 });
-  let next;
-  try { next = JSON.parse(text); } catch { return new Response("Bad JSON", { status: 400 }); }
-  if (typeof next?.u !== "number" || typeof next?.s !== "string") return new Response("Bad data", { status: 400 });
-  if (saved && saved.u > next.u) return new Response("Newer copy exists", { status: 409 });
-  await store.setJSON(user, next);
-  return Response.json({ ok: true });
+  const ok = users().some(([u, p]) => u === user && req.headers.get("x-key") === createHash("sha256").update(`${u}:${p}`).digest("hex"));
+  if (!ok) return new Response("Unauthorized", { status: 401 });
+  if (req.method === "GET") return Response.json(await read(user));
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  const { cmd, k, v, sym, time } = await req.json();
+  const T = ["stop", "close", "buy", "sell"].includes(cmd) ? await tickers() : {};
+  const last = cmd === "buy" || cmd === "sell" ? (await candles(sym, (await read(user)).cfg.tf, 5)).at(-2) : null;
+  const S = await update(user, (S) => {
+    const shut = (p) => exit(S, p, T[p.sym]?.px, "Manual");
+    if (cmd === "start") { S.running = true; S.paused = false; }
+    if (cmd === "pause") { S.paused = !S.paused; S.wait = {}; }
+    if (cmd === "stop") { [...S.ps].forEach(shut); S.running = false; S.wait = {}; }
+    if (cmd === "close") S.ps.filter((p) => !time || (p.time === time && p.sym === sym)).forEach(shut);
+    if (last) open(S, sym, cmd === "buy" ? 1 : -1, T[sym]?.px, last, "Manual");
+    // settings never close trades: open trades keep their own stop, target, fee and expiry
+    if (cmd === "cfg" && Object.hasOwn(DEF, k)) {
+      S.cfg[k] = k === "max" ? Math.min(10, Math.max(1, +v || 1)) : v;
+      S.wait = {};
+      if (k === "start" && !S.trades.length && !S.ps.length) S.bal = +v;
+    }
+    if (cmd === "reset") Object.assign(S, fresh(S.cfg));
+  });
+  return Response.json(S);
 };
 
 export const config = { path: "/api/sync" };
