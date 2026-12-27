@@ -51,10 +51,16 @@ table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{padding:5px 7
 'use strict';
 const TF={'1m':60000,'5m':300000,'15m':900000};
 const PAIRS={BTCUSDT:80000,ETHUSDT:3000,SOLUSDT:150,XRPUSDT:2,DOGEUSDT:.15,BNBUSDT:700,ADAUSDT:.5,LINKUSDT:15};
-const DEF={scan:Object.keys(PAIRS),sym:'BTCUSDT',tf:'5m',mode:'live',start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,max:10,lev:10,size:'risk',margin:5,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false};
+const VOL={},wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function loadPairs(){try{const j=await(await fetch('https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES',{signal:AbortSignal.timeout(8000)})).json();
+ for(const t of j.data.sort((a,b)=>b.usdtVolume-a.usdtVolume)){PAIRS[t.symbol]=+t.lastPr;VOL[t.symbol]=+t.usdtVolume}}catch(e){}}
+/* every USDT futures pair, unless narrowed by the two filters */
+function scanList(){const only=String(S.cfg.only).toUpperCase().split(/[\s,]+/).filter(Boolean);
+ return Object.keys(PAIRS).filter(x=>(VOL[x]||0)>=S.cfg.minVol*1e6&&(!only.length||only.includes(x)))}
+const DEF={only:'',minVol:0,sym:'BTCUSDT',tf:'5m',mode:'live',start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,max:10,lev:10,size:'risk',margin:5,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false};
 const $=id=>document.getElementById(id);
 const fresh=cfg=>({cfg:{...DEF,...cfg},bal:cfg?.start??DEF.start,trades:[],ps:[],pend:{},running:false,paused:false,u:0});
-let S,user,key,synced=false,C=[],D={},notes={},seenMsg={},feed='',ws,timers=[],gen=0,lastMsg=0,pushT,note='Waiting for a closed candle',busy=false;
+let S,user,key,synced=false,C=[],D={},notes={},seenMsg={},feed='',socks=[],timers=[],gen=0,lastMsg=0,pushT,note='Waiting for a closed candle',busy=false;
 
 /* ---------- persistence and sync ---------- */
 function save(){S.u=Date.now();store();clearTimeout(pushT);pushT=setTimeout(push,1500)}
@@ -72,36 +78,45 @@ async function rest(sym,limit){const tf=S.cfg.tf;
  const j=await r.json();if(!j.data?.length)throw 0;return j.data.map(row).sort((a,b)=>a.t-b.t)}
 const row=a=>({t:+a[0],o:+a[1],h:+a[2],l:+a[3],c:+a[4]});
 function simHistory(sym){const ms=TF[S.cfg.tf],now=Math.floor(Date.now()/ms)*ms,old=D[sym]?.at(-1);if(old&&old.t>=now-ms)return;
- let p=old?.c||S.ps.find(x=>x.sym===sym)?.entry||PAIRS[sym];const a=[];
+ let p=old?.c||S.ps.find(x=>x.sym===sym)?.entry||PAIRS[sym]||1;const a=[];
  for(let i=150;i>=0;i--){const c={t:now-i*ms,o:p,h:p,l:p,c:p};for(let k=0;k<30;k++)simStep(c,30);p=c.c;a.push(c)}D[sym]=a}
 let drift=0;
 function simStep(c,steps){if(Math.random()<.02)drift=(Math.random()-.5)*.6;
  const vol=.0015*Math.sqrt(TF[S.cfg.tf]/60000/steps);
  c.c*=1+vol*((Math.random()+Math.random()+Math.random()-1.5)*2+drift*.3);c.h=Math.max(c.h,c.c);c.l=Math.min(c.l,c.c)}
-function stopFeed(){gen++;timers.forEach(clearInterval);timers=[];if(ws){ws.onclose=null;ws.close();ws=null}}
-const symbols=()=>[...new Set([S.cfg.sym,...S.cfg.scan,...S.ps.map(p=>p.sym)])];
+function stopFeed(){gen++;timers.forEach(clearInterval);timers=[];socks.forEach(w=>{w.onclose=null;w.close()});socks=[]}
+const symbols=()=>[...new Set([S.cfg.sym,...S.ps.map(p=>p.sym),...scanList()])];
 const view=()=>C=D[S.cfg.sym]||[];
 async function startFeed(){stopFeed();const g=gen,syms=symbols();feed='Loading';view();render();
- if(S.cfg.mode!=='live'){sim(syms);view();render();return}
- const res=await Promise.allSettled(syms.map(x=>rest(x,200)));if(g!==gen)return;
- D={};res.forEach((r,i)=>{if(r.status==='fulfilled')D[syms[i]]=r.value});
- const missing=S.ps.some(p=>p.src==='live'&&!D[p.sym]);
- if(!Object.keys(D).length&&!missing){sim(syms);view();render();return}
- feed='Bitget live';view();catchUp();socket(g,Object.keys(D));
- if(missing||Object.keys(D).length<syms.length)timers.push(setTimeout(startFeed,30000));
- timers.push(setInterval(async()=>{if(busy)return;busy=true;await Promise.all(Object.keys(D).filter(x=>Date.now()-(seenMsg[x]||0)>8000).map(async x=>{try{const d=await rest(x,3);if(g===gen)d.forEach(c=>tick(x,c))}catch(e){}}));busy=false},3000));render()}
+ const toSim=()=>{sim([...new Set([S.cfg.sym,...S.ps.map(p=>p.sym),...syms])].slice(0,20));view();render()};
+ if(S.cfg.mode!=='live')return toSim();
+ D={};let got=[],first=true;
+ /* 8 requests per second stays under Bitget's limit; one socket per 48 pairs */
+ for(let i=0;i<syms.length;i+=8){const part=syms.slice(i,i+8),res=await Promise.allSettled(part.map(x=>rest(x,200)));if(g!==gen)return;
+  res.forEach((r,n)=>{if(r.status==='fulfilled'){D[part[n]]=r.value;got.push(part[n])}});
+  const missing=S.ps.some(p=>p.src==='live'&&!D[p.sym]);
+  if(first){first=false;if(!got.length){if(!missing)return toSim();timers.push(setTimeout(startFeed,30000));return}
+   if(missing)timers.push(setTimeout(startFeed,30000));catchUp();poll(g)}
+  if(got.length>=48||i+8>=syms.length){if(got.length)socket(g,got);got=[]}
+  feed=i+8<syms.length?`Bitget live, loading ${i+8}/${syms.length}`:'Bitget live';view();render();await wait(1000);if(g!==gen)return}}
+/* REST backup for the chart pair and pairs with open trades */
+function poll(g){timers.push(setInterval(async()=>{if(busy)return;busy=true;
+ for(const x of new Set([S.cfg.sym,...S.ps.map(p=>p.sym)]))if(D[x]&&Date.now()-(seenMsg[x]||0)>8000)try{const d=await rest(x,3);if(g===gen)d.forEach(c=>tick(x,c))}catch(e){}
+ busy=false},3000))}
+const reloading=new Set();
+async function refresh(x){if(reloading.has(x))return;reloading.add(x);const g=gen;try{const d=await rest(x,200);if(g===gen){D[x]=d;for(const p of [...S.ps])if(p.sym===x)for(const c of d)if(c.t>p.seen&&S.ps.includes(p))check(p,c.l,c.h)}}catch(e){}reloading.delete(x)}
 function sim(syms){S.pend={};feed='Simulated market';syms.forEach(simHistory);timers.push(setInterval(()=>{const ms=TF[S.cfg.tf],t=Math.floor(Date.now()/ms)*ms;for(const x of syms){if(!D[x])return;let c={...D[x].at(-1)};
  if(t>c.t)c={t,o:c.c,h:c.c,l:c.c,c:c.c};simStep(c,ms/500);tick(x,c)}},500))}
 function socket(g,syms){const args=syms.map(instId=>({instType:'USDT-FUTURES',channel:'candle'+S.cfg.tf,instId}));
- ws=new WebSocket('wss://ws.bitget.com/v2/ws/public');ws.onopen=()=>ws.send(JSON.stringify({op:'subscribe',args}));
+ let ws=new WebSocket('wss://ws.bitget.com/v2/ws/public');ws.onopen=()=>ws.send(JSON.stringify({op:'subscribe',args}));
  ws.onmessage=e=>{if(g!==gen||e.data==='pong')return;const m=JSON.parse(e.data);if(!m.data)return;const x=m.arg.instId;seenMsg[x]=Date.now();m.data.map(row).sort((a,b)=>a.t-b.t).forEach(c=>tick(x,c))};
  ws.onclose=()=>setTimeout(()=>{if(g===gen)socket(g,syms)},3000);
- const w=ws;timers.push(setInterval(()=>{if(w.readyState===1)w.send('ping')},25000))}
+ const w=ws;socks.push(w);timers.push(setInterval(()=>{if(w.readyState===1)w.send('ping')},25000))}
 /* apply candles missed while the app was closed to an open position (stop checked first) */
 function catchUp(){for(const p of [...S.ps])for(const c of D[p.sym]||[]){if(c.t>p.seen&&S.ps.includes(p))check(p,c.l,c.h)}}
-let drawT;const later=()=>{if(!drawT)drawT=setTimeout(()=>{drawT=0;view();render()},250)};
+let drawT;const later=()=>{if(!drawT)drawT=setTimeout(()=>{drawT=0;view();render()},500)};
 function tick(sym,c){const a=D[sym],last=a?.at(-1);if(!last||c.t<last.t)return;C=a;
- if(c.t>last.t){if(c.t-last.t>TF[S.cfg.tf]*1.5){if(S.cfg.mode==='sim')D={};startFeed();return}a.push(c);if(a.length>300)a.shift();onClose(sym)}else a[a.length-1]=c;
+ if(c.t>last.t){if(c.t-last.t>TF[S.cfg.tf]*1.5){if(S.cfg.mode==='sim'){D={};startFeed()}else refresh(sym);return}a.push(c);if(a.length>300)a.shift();onClose(sym)}else a[a.length-1]=c;
  const px=c.c;for(const p of [...S.ps])if(p.sym===sym){p.seen=c.t;check(p,px,px)}
  const q=S.pend[sym];if(q&&canEnter()&&(q.dir>0?px<=q.level:px>=q.level)){delete S.pend[sym];open(sym,q.dir,px,q.candle,'50% retrace')}
  view();later()}
@@ -123,7 +138,7 @@ function evaluate(i){const f=S.cfg,c=C[i],p=C[i-1];if(i<50)return null;
 function onClose(sym){const i=C.length-2;
  for(const p of [...S.ps])if(p.sym===sym&&++p.bars>=S.cfg.hold)exit(p,C[i].c,'Time');
  if(S.pend[sym]&&--S.pend[sym].ttl<0)delete S.pend[sym];
- if(!S.cfg.scan.includes(sym))return;
+ if(!scanList().includes(sym)||Date.now()-C[i+1].t>TF[S.cfg.tf]*1.5)return;
  const s=evaluate(i);notes[sym]=!s?'Waiting':s.blocked||'Triggered: '+(s.dir>0?'long ':'short ')+(s.names.join(' + ')||'50% retrace');
  if(!s||s.blocked||!canEnter())return;
  if(s.names.length)open(sym,s.dir,C[i+1].o,s.candle,s.names.join('+'));
@@ -159,7 +174,8 @@ function render(){const T=S.trades,f=S.cfg,P=S.ps;
  $('status').textContent=`${f.sym} ${f.tf}, ${feed}, ${fx(price())}${synced?', synced':', not synced'}`;
  const a=C[C.length-1],b=C[C.length-2];
  if(b)$('rules').innerHTML='<tr><th>Candle</th><th>Forming</th><th>Last closed</th></tr>'+[['Open',c=>fx(c.o)],['High',c=>fx(c.h)],['Low',c=>fx(c.l)],['Close',c=>fx(c.c)],['Body size',c=>fx(body(c))],['Body / range',c=>(ratio(c)*100).toFixed(0)+'%']].map(r=>`<tr><td>${r[0]}</td><td>${r[1](a)}</td><td>${r[1](b)}</td></tr>`).join('');
- $('signal').innerHTML=f.scan.map(x=>`<b>${x}</b> ${fx(price(x))}: ${esc(S.pend[x]?'Limit at '+fx(S.pend[x].level):notes[x]||'Waiting')}`).join('<br>')||'No pairs selected for scanning';
+ const L=scanList(),hot=L.filter(x=>S.pend[x]||notes[x]?.startsWith('Triggered'));
+ $('signal').innerHTML=`Scanning ${L.filter(x=>D[x]).length} of ${L.length} pairs<br>`+(hot.slice(0,20).map(x=>`<b>${esc(x)}</b> ${fx(price(x))}: ${esc(S.pend[x]?'Limit at '+fx(S.pend[x].level):notes[x])}`).join('<br>')||'No signals yet');
  const h=P.map((p,i)=>`<tr><td>${p.sym} ${p.dir>0?'Long':'Short'} ${p.lev||10}x</td><td>${fx(p.entry)}</td><td>${fx(p.sl)}</td><td>${fx(p.tp)}</td><td>${fx(p.liq)}</td><td>${money(p.margin||0)}</td><td class="${cls(live(p))}">${money(live(p))}</td><td><button data-i="${i}">Close</button></td></tr>`).join('');
  const html=h?'<tr><th>Open trade</th><th>Entry</th><th>Stop</th><th>Target</th><th>Liquidation</th><th>Margin</th><th>PnL</th><th></th></tr>'+h:'<tr><td>No open trades</td></tr>';
  if($('open').innerHTML!==html)$('open').innerHTML=html;
@@ -184,20 +200,44 @@ function settings(){const f=S.cfg;
  chk=(k,l)=>`<label class="c"><input type="checkbox" data-k="${k}"${f[k]?' checked':''}>${l}</label>`;
  $('set').innerHTML=sel('sym','Chart pair',Object.keys(PAIRS).map(k=>[k,k]))+sel('tf','Timeframe',Object.keys(TF).map(k=>[k,k]))+sel('mode','Market data',[['live','Bitget live'],['sim','Simulated']])
  +num('start','Start balance $')+num('risk','Risk per trade %')+sel('sl','Stop from',[['extreme','Candle extreme'],['open','Candle open']])+num('buf','Stop buffer %')+num('minStop','Minimum stop %')+num('rr','Reward per 1 risk')+num('fee','Fee per side %')+num('n','Swing candles')+num('hold','Max candles held')+num('max','Max open trades (1-10)')+sel('lev','Leverage',[1,2,3,5,10,20,25,50,75,100].map(v=>[v,v+'x']))+sel('size','Position size',[['risk','By risk %'],['margin','By margin %']])+num('margin','Margin per trade %')+sel('need','Signals required',[[1,'Any one'],[2,'Any two']])
- +Object.keys(PAIRS).map(x=>`<label class="c"><input type="checkbox" data-scan="${x}"${f.scan.includes(x)?' checked':''}>Scan ${x.replace('USDT','')}</label>`).join('')+chk('auto','Auto-trade')+chk('trend','Trade with trend only')+chk('bos','Break of structure')+chk('engulf','Engulfing body')+chk('retrace','50% retracement')+chk('maru','Marubozu')}
-$('set').onchange=e=>{const t=e.target,k=t.dataset.k,x=t.dataset.scan;
- if(x){S.cfg.scan=t.checked?[...S.cfg.scan,x]:S.cfg.scan.filter(y=>y!==x);delete S.pend[x];save();startFeed();return}
+ +`<label>Scan only these (blank = all)<input data-k="only" value="${esc(f.only)}"></label>`+num('minVol','Min 24h volume, million $')+chk('auto','Auto-trade')+chk('trend','Trade with trend only')+chk('bos','Break of structure')+chk('engulf','Engulfing body')+chk('retrace','50% retracement')+chk('maru','Marubozu')}
+$('set').onchange=e=>{const t=e.target,k=t.dataset.k;
  if(!k)return;
  let v=t.type==='checkbox'?t.checked:t.type==='number'||k==='need'||k==='lev'?Math.max(0,+t.value||0):t.value;
  if(['n','hold','start','rr'].includes(k))v=Math.max(k==='n'?2:k==='rr'?.5:1,v);
  if(k==='max')v=Math.min(10,Math.max(1,Math.round(v)));
  const market=['tf','mode'].includes(k);
+ const reload=market||k==='only'||k==='minVol';
  if(market)closeAll('Manual');
  if(k==='start'&&!S.trades.length&&!S.ps.length)S.bal=v;
- S.cfg[k]=v;S.pend={};if(market){D={};notes={}}save();settings();if(market||(k==='sym'&&!D[v]))startFeed();else{view();render()}};
+ S.cfg[k]=v;S.pend={};if(market){D={};notes={}}save();settings();if(reload||(k==='sym'&&!D[v]))startFeed();else{view();render()}};
 $('start').onclick=async()=>{if(S.running){closeAll('Manual');S.running=false;S.pend={}}else{if(await pull()){settings();await startFeed()}S.running=true;S.paused=false;navigator.wakeLock?.request('screen').catch(()=>{})}save();render()};
 $('pause').onclick=()=>{S.paused=!S.paused;S.pend={};save();render()};
 function manual(d){if(!C.length||feed==='Loading'||S.ps.length>=S.cfg.max||S.bal<=1)return;const c=C[C.length-2];open(S.cfg.sym,d,price(),c,'Manual');render()}
 $('buy').onclick=()=>manual(1);$('sell').onclick=()=>manual(-1);
 $('close').onclick=()=>{if(C.length){closeAll('Manual');render()}};
-$('open').onclick=e=>{const p=S.ps[e.target.dataset.i];if(p){exit(p,price(p.sym),'Manual');render(
+$('open').onclick=e=>{const p=S.ps[e.target.dataset.i];if(p){exit(p,price(p.sym),'Manual');render()}};
+$('reset').onclick=()=>{if(!confirm('Erase balance and trade history for this account?'))return;S=fresh(S.cfg);D={};notes={};save();startFeed()};
+
+async function sha(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+async function signIn(u,k){user=u;key=k;S=fresh();
+ try{const x=JSON.parse(localStorage.getItem('pt_'+u));if(x)adopt(x)}catch(e){}
+ await Promise.all([pull(),loadPairs()]);$('login').hidden=true;$('app').hidden=false;settings();startFeed()}
+$('signin').onclick=async()=>{const u=$('user').value.trim().toLowerCase(),k=await sha(u+':'+$('pass').value),err=t=>$('err').textContent=t;
+ let ok;try{const r=await api(u,k);if(r.status===401)return err('Wrong username or password');ok=r.ok}catch(e){}
+ try{if(ok)localStorage.setItem('pt_key_'+u,k);else if(localStorage.getItem('pt_key_'+u)!==k)return err('Cannot reach the sync server. Deploy to Netlify, then try again.');
+  localStorage.setItem('pt_session',JSON.stringify([u,k]))}catch(e){if(!ok)return err('Cannot sign in offline')}
+ signIn(u,k)};
+$('pass').onkeydown=e=>{if(e.key==='Enter')$('signin').click()};
+$('logout').onclick=async()=>{S.running=false;save();await push();try{localStorage.removeItem('pt_session')}catch(e){}location.reload()};
+try{const s=JSON.parse(localStorage.getItem('pt_session'));if(s)signIn(...s)}catch(e){}
+/* other devices: refresh while this one is not running the bot */
+setInterval(async()=>{if(S&&!S.running&&!document.hidden&&await pull()){settings();startFeed()}},60000);
+addEventListener('resize',()=>S&&draw());
+
+/* ---------- PWA ---------- */
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
+let prompt_;addEventListener('beforeinstallprompt',e=>{e.preventDefault();prompt_=e});
+$('install').onclick=async()=>{if(prompt_){prompt_.prompt();await prompt_.userChoice;prompt_=null}else alert('To install: on iPhone use Share, then Add to Home Screen. On Android or desktop use the browser menu, then Install app.')};
+addEventListener('appinstalled',()=>$('install').hidden=true);
+</script></body></html>
