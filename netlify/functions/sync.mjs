@@ -2,11 +2,13 @@ import { getStore } from "@netlify/blobs";
 import { createHash } from "node:crypto";
 
 export default async (req) => {
-  // Set USER1_PASS and USER2_PASS in Netlify to change the passwords
-  const users = { user1: process.env.USER1_PASS, user2: process.env.USER2_PASS };
-  const user = req.headers.get("x-user");
-  if (!Object.hasOwn(users, user) || !users[user] || req.headers.get("x-key") !== createHash("sha256").update(`${user}:${users[user]}`).digest("hex"))
-    return new Response("Unauthorized", { status: 401 });
+  // Logins come from Netlify environment variables: USER1, PASS1, USER2, PASS2
+  const env = process.env;
+  const user = (req.headers.get("x-user") || "").toLowerCase();
+  const sha = (t) => createHash("sha256").update(t).digest("hex");
+  const match = [[env.USER1, env.PASS1], [env.USER2, env.PASS2]].some(([name, pass]) =>
+    name && pass && name.trim().toLowerCase() === user && req.headers.get("x-key") === sha(`${user}:${pass}`));
+  if (!match) return new Response("Unauthorized", { status: 401 });
   const store = getStore({ name: "paper", consistency: "strong" });
   const saved = await store.get(user, { type: "json" });
   if (req.method === "GET") return Response.json(saved);
