@@ -1,6 +1,6 @@
 import { getStore } from "@netlify/blobs";
 // The trading engine. Runs every minute on Netlify, with or without any browser open.
-export const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',only:'',minVol:0,start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,hold:12,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false,max:10,lev:10,size:'risk',margin:5};
+export const DEF={sym:'BTCUSDT',tf:'5m',mode:'live',only:'',minVol:0,start:100,risk:1,sl:'extreme',buf:.05,rr:1.5,n:12,need:1,fee:.06,minStop:.3,auto:true,trend:true,bos:true,engulf:true,retrace:true,maru:false,max:10,lev:10,size:'risk',margin:5};
 const MS={'1m':6e4,'5m':3e5,'15m':9e5}, wait=ms=>new Promise(r=>setTimeout(r,ms));
 export const users=()=>[1,2,3,4].map(i=>[(process.env['USER'+i]||'').trim().toLowerCase(),process.env['PASS'+i]]).filter(([u,p])=>u&&p);
 const api=async q=>(await (await fetch('https://api.bitget.com/api/v2/mix/market/'+q,{signal:AbortSignal.timeout(6000)})).json()).data;
@@ -18,7 +18,7 @@ export function open(S,sym,dir,px,k,name){const f=S.cfg;if(S.ps.length>=f.max||S
  const free=S.bal-S.ps.reduce((a,p)=>a+p.margin,0),lev=+f.lev;
  let qty=f.size==='margin'?S.bal*f.margin/100*lev/px:S.bal*f.risk/100/(dist+px*f.fee/50);
  qty=Math.min(qty,free*lev/(px*(1+lev*f.fee/50)));if(!(qty*px>1))return;
- const now=Date.now();S.ps.push({sym,dir,entry:px,sl,tp:px+dir*dist*f.rr,liq:px*(1-dir*(1/lev-.005)),lev,qty,margin:qty*px/lev,fee:f.fee,end:now+f.hold*MS[f.tf],name,time:now,seen:now,src:'live',bars:0})}
+ const now=Date.now();S.ps.push({sym,dir,entry:px,sl,tp:px+dir*dist*f.rr,liq:px*(1-dir*(1/lev-.005)),lev,qty,margin:qty*px/lev,fee:f.fee,name,time:now,seen:now,src:'live',bars:0})}
 export function exit(S,p,px,why){const i=S.ps.indexOf(p);if(i<0||!px)return;const fee=p.fee??S.cfg.fee;
  const g=why==='Liquidation'?-p.margin:Math.max(-p.margin,(px-p.entry)*p.dir*p.qty-fee/100*(p.entry+px)*p.qty);
  S.bal+=g;S.ps.splice(i,1);S.trades.push({...p,exit:px,out:Date.now(),pnl:g,why});S.trades=S.trades.slice(-500)}
@@ -49,8 +49,7 @@ async function run(){const began=Date.now(),T=await tickers(),cache={};
   await update(name,S=>{
    for(const p of [...S.ps]){for(const c of mins[p.sym]||[]){if(c.t<=p.seen)continue;const stop=p.dir>0?Math.max(p.sl,p.liq):Math.min(p.sl,p.liq);
       if(p.dir>0?c.l<=stop:c.h>=stop){exit(S,p,stop,stop===p.liq?'Liquidation':'SL');break}
-      if(p.dir>0?c.h>=p.tp:c.l<=p.tp){exit(S,p,p.tp,'TP');break}if(c.t+6e4<=Date.now())p.seen=c.t}
-    if(S.ps.includes(p)&&Date.now()>=(p.end??p.time+S.cfg.hold*MS[S.cfg.tf]))exit(S,p,T[p.sym]?.px,'Time')}
+      if(p.dir>0?c.h>=p.tp:c.l<=p.tp){exit(S,p,p.tp,'TP');break}if(c.t+6e4<=Date.now())p.seen=c.t}}
    const can=s=>S.running&&!S.paused&&S.cfg.auto&&!S.ps.some(p=>p.sym===s);
    for(const [s,q] of Object.entries(S.wait)){const px=T[s]?.px;if(Date.now()>q.until)delete S.wait[s];else if(can(s)&&(q.dir>0?px<=q.level:px>=q.level)){open(S,s,q.dir,px,q.candle,'50% retrace');delete S.wait[s]}}
    for(const [s,g] of Object.entries(found)){if(!can(s))continue;if(g.names.length)open(S,s,g.dir,T[s].px,g.candle,g.names.join('+'));
